@@ -1,0 +1,68 @@
+# Aviso del número: cuando llega un número nuevo (AAAA-MM-DD/index.html), espera a que
+# GitHub Pages lo publique y abre una issue con el enlace. Quien vigila el repositorio
+# recibe la notificación en GitHub Mobile y por correo.
+#
+# La issue la abre el bot de GitHub Actions y no el dueño del token, porque GitHub
+# no avisa a nadie de lo que hace él mismo.
+
+name: Aviso del número
+
+on:
+  push:
+    branches: [main]
+    paths: ['*/index.html']
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: aviso
+  cancel-in-progress: false
+
+jobs:
+  aviso:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Abrir la issue con el enlace del número
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $owner, $name = $env:REPO.Split('/')
+          $site = "https://$($owner.ToLowerInvariant()).github.io/$name"
+          $es = [Globalization.CultureInfo]::GetCultureInfo('es-ES')
+
+          # Días que trae este commit (un número borrado no avisa).
+          $files = gh api "repos/$env:REPO/commits/$env:SHA" --jq '.files[] | select(.status != "removed") | .filename'
+          $dates = @($files | ForEach-Object { if ($_ -match '^(\d{4}-\d{2}-\d{2})/index\.html$') { $Matches[1] } })
+          if (-not $dates) { Write-Host 'Este commit no trae ningún número.'; exit 0 }
+
+          $titles = @(gh issue list --repo $env:REPO --state all --limit 500 --json title --jq '.[].title')
+          foreach ($d in $dates) {
+            $day = [datetime]::ParseExact($d, 'yyyy-MM-dd', $null)
+            $title = 'Número del {0} · {1}' -f $d, $day.ToString("dddd, d 'de' MMMM", $es)
+            if ($titles | Where-Object { $_ -like "Número del $d*" }) { Write-Host "Ya hay aviso del $d (se ha sustituido el número): no se repite."; continue }
+
+            # Pages tarda uno o dos minutos en publicar: se espera hasta 10 min a que responda.
+            $url = "$site/$d/"
+            $ready = $false
+            for ($i = 0; $i -lt 40 -and -not $ready; $i++) {
+              try { $ready = ((Invoke-WebRequest -Uri $url -Method Head -SkipHttpErrorCheck).StatusCode -eq 200) } catch { }
+              if (-not $ready) { Start-Sleep -Seconds 15 }
+            }
+            if (-not $ready) { Write-Host "::warning::$url no responde todavía; se avisa igualmente." }
+
+            $body = "Ya está aquí el número de hoy: $url`n`nSe abre con la contraseña de la revista."
+            gh issue create --repo $env:REPO --title $title --body $body
+            Write-Host "Aviso abierto: $title"
+
+            # Solo queda abierta la issue del último número.
+            $open = gh issue list --repo $env:REPO --state open --limit 100 --json number,title | ConvertFrom-Json
+            $open | Where-Object { $_.title -like 'Número del *' -and $_.title -notlike "Número del $d*" } |
+              ForEach-Object { gh issue close $_.number --repo $env:REPO --reason completed | Out-Null }
+          }
